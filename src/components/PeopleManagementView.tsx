@@ -23,6 +23,8 @@ import {
   JOB_ROLES,
   type HubProfile,
   type HubResource,
+  type HubResourceFeature,
+  type HubUserFeaturePermission,
   type HubUserPermission,
   type JobRole,
 } from '../types/database.types';
@@ -56,6 +58,8 @@ export function PeopleManagementView({ onBack }: PeopleManagementViewProps) {
   const [people, setPeople] = useState<HubProfile[]>([]);
   const [permissionResources, setPermissionResources] = useState<HubResource[]>([]);
   const [permissionsMap, setPermissionsMap] = useState<Record<string, Record<string, boolean>>>({});
+  const [featuresByResource, setFeaturesByResource] = useState<Record<string, HubResourceFeature[]>>({});
+  const [featurePermsMap, setFeaturePermsMap] = useState<Record<string, Record<string, boolean>>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -88,7 +92,7 @@ export function PeopleManagementView({ onBack }: PeopleManagementViewProps) {
 
   const loadAll = useCallback(async () => {
     setError(null);
-    const [profilesRes, resourcesRes, permsRes] = await Promise.all([
+    const [profilesRes, resourcesRes, permsRes, featuresRes, featurePermsRes] = await Promise.all([
       hubDb()
         .from('profiles')
         .select(
@@ -108,6 +112,15 @@ export function PeopleManagementView({ onBack }: PeopleManagementViewProps) {
       hubDb()
         .from('user_permissions')
         .select('id, user_id, resource_id, can_access, granted_by, created_at, updated_at'),
+      hubDb()
+        .from('resource_features')
+        .select('id, resource_id, feature_key, label, description, default_on, display_order, is_active')
+        .eq('is_active', true)
+        .order('display_order', { ascending: true })
+        .order('label', { ascending: true }),
+      hubDb()
+        .from('user_feature_permissions')
+        .select('id, user_id, feature_id, can_access, granted_by'),
     ]);
 
     if (profilesRes.error) {
@@ -127,6 +140,24 @@ export function PeopleManagementView({ onBack }: PeopleManagementViewProps) {
         nextMap[row.user_id][row.resource_id] = row.can_access;
       }
       setPermissionsMap(nextMap);
+    }
+
+    if (!featuresRes.error) {
+      const grouped: Record<string, HubResourceFeature[]> = {};
+      for (const feat of (featuresRes.data || []) as HubResourceFeature[]) {
+        if (!grouped[feat.resource_id]) grouped[feat.resource_id] = [];
+        grouped[feat.resource_id].push(feat);
+      }
+      setFeaturesByResource(grouped);
+    }
+
+    if (!featurePermsRes.error) {
+      const nextFMap: Record<string, Record<string, boolean>> = {};
+      for (const row of (featurePermsRes.data || []) as HubUserFeaturePermission[]) {
+        if (!nextFMap[row.user_id]) nextFMap[row.user_id] = {};
+        nextFMap[row.user_id][row.feature_id] = row.can_access;
+      }
+      setFeaturePermsMap(nextFMap);
     }
 
     setLoading(false);
@@ -238,6 +269,74 @@ export function PeopleManagementView({ onBack }: PeopleManagementViewProps) {
         },
       }));
       setError(`Não foi possível atualizar a permissão: ${upsertErr.message}`);
+    } else if (nextValue) {
+      // Ao habilitar uma ferramenta pela primeira vez, ativa automaticamente os módulos padrão (default_on)
+      const resourceFeatures = featuresByResource[resourceId] || [];
+      const existingUserFeats = featurePermsMap[userId] || {};
+      const hasAnyFeature = resourceFeatures.some((f) => existingUserFeats[f.id]);
+      if (!hasAnyFeature) {
+        const defaults = resourceFeatures.filter((f) => f.default_on);
+        if (defaults.length > 0) {
+          setFeaturePermsMap((prev) => {
+            const nextUser = { ...(prev[userId] || {}) };
+            for (const f of defaults) nextUser[f.id] = true;
+            return { ...prev, [userId]: nextUser };
+          });
+          await hubDb()
+            .from('user_feature_permissions')
+            .upsert(
+              defaults.map((f) => ({
+                user_id: userId,
+                feature_id: f.id,
+                can_access: true,
+                granted_by: currentProfile?.id || null,
+              })),
+              { onConflict: 'user_id,feature_id' }
+            );
+        }
+      }
+    }
+
+    setTogglingKey(null);
+  }
+
+  async function handleToggleFeaturePermission(
+    userId: string,
+    featureId: string,
+    nextValue: boolean
+  ) {
+    const key = `feat:${userId}:${featureId}`;
+    setTogglingKey(key);
+
+    setFeaturePermsMap((prev) => ({
+      ...prev,
+      [userId]: {
+        ...(prev[userId] || {}),
+        [featureId]: nextValue,
+      },
+    }));
+
+    const { error: upsertErr } = await hubDb()
+      .from('user_feature_permissions')
+      .upsert(
+        {
+          user_id: userId,
+          feature_id: featureId,
+          can_access: nextValue,
+          granted_by: currentProfile?.id || null,
+        },
+        { onConflict: 'user_id,feature_id' }
+      );
+
+    if (upsertErr) {
+      setFeaturePermsMap((prev) => ({
+        ...prev,
+        [userId]: {
+          ...(prev[userId] || {}),
+          [featureId]: !nextValue,
+        },
+      }));
+      setError(`Não foi possível atualizar a permissão do módulo: ${upsertErr.message}`);
     }
 
     setTogglingKey(null);
@@ -560,48 +659,99 @@ export function PeopleManagementView({ onBack }: PeopleManagementViewProps) {
                     </div>
                   </div>
 
-                  {/* Checkboxes de Acesso às Ferramentas do Hub */}
-                  <div className="mt-4 pt-4 border-t border-[#e5e9f0] flex flex-wrap items-center gap-3">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#5a6577] mr-1">
-                      <Shield className="h-3.5 w-3.5 text-[#012d63]" />
-                      Acessos:
-                    </span>
+                  {/* Checkboxes de Acesso às Ferramentas do Hub + Sub-módulos */}
+                  <div className="mt-4 pt-4 border-t border-[#e5e9f0] space-y-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#5a6577] mr-1">
+                        <Shield className="h-3.5 w-3.5 text-[#012d63]" />
+                        Acessos:
+                      </span>
 
-                    {isDevPerson ? (
-                      <span className="text-xs font-semibold text-[#012d63] bg-[#012d63]/8 border border-[#012d63]/20 rounded-xl px-3 py-1">
-                        Acesso total a todas as ferramentas e gestão do Hub
-                      </span>
-                    ) : permissionResources.length === 0 ? (
-                      <span className="text-xs text-[#8a94a6]">
-                        Nenhuma ferramenta com controle de permissão cadastrada.
-                      </span>
-                    ) : (
+                      {isDevPerson ? (
+                        <span className="text-xs font-semibold text-[#012d63] bg-[#012d63]/8 border border-[#012d63]/20 rounded-xl px-3 py-1">
+                          Acesso total a todas as ferramentas, módulos e gestão do Hub
+                        </span>
+                      ) : permissionResources.length === 0 ? (
+                        <span className="text-xs text-[#8a94a6]">
+                          Nenhuma ferramenta com controle de permissão cadastrada.
+                        </span>
+                      ) : (
+                        permissionResources.map((res) => {
+                          const checked = Boolean(permissionsMap[person.id]?.[res.id]);
+                          const isBusy = togglingKey === `${person.id}:${res.id}`;
+                          return (
+                            <label
+                              key={res.id}
+                              className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer select-none ${
+                                checked
+                                  ? 'border-[#012d63] bg-[#012d63]/6 text-[#012d63]'
+                                  : 'border-[#d0d9e6] bg-[#f6f7f9] text-[#5a6577] hover:border-[#012d63]/40'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={isBusy}
+                                onChange={(e) =>
+                                  handleTogglePermission(person.id, res.id, e.target.checked)
+                                }
+                                className="h-4 w-4 rounded accent-[#012d63] cursor-pointer"
+                              />
+                              <span>{res.name}</span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {/* Sub-checkboxes de módulos internos para ferramentas marcadas */}
+                    {!isDevPerson &&
                       permissionResources.map((res) => {
-                        const checked = Boolean(permissionsMap[person.id]?.[res.id]);
-                        const isBusy = togglingKey === `${person.id}:${res.id}`;
+                        const hasTool = Boolean(permissionsMap[person.id]?.[res.id]);
+                        const features = featuresByResource[res.id] || [];
+                        if (!hasTool || features.length === 0) return null;
+
                         return (
-                          <label
-                            key={res.id}
-                            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer select-none ${
-                              checked
-                                ? 'border-[#012d63] bg-[#012d63]/6 text-[#012d63]'
-                                : 'border-[#d0d9e6] bg-[#f6f7f9] text-[#5a6577] hover:border-[#012d63]/40'
-                            }`}
+                          <div
+                            key={`sub-${res.id}`}
+                            className="rounded-2xl bg-[#f6f7f9] border border-[#e5e9f0] px-3.5 py-2.5 flex flex-wrap items-center gap-2"
                           >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              disabled={isBusy}
-                              onChange={(e) =>
-                                handleTogglePermission(person.id, res.id, e.target.checked)
-                              }
-                              className="h-4 w-4 rounded accent-[#012d63] cursor-pointer"
-                            />
-                            <span>{res.name}</span>
-                          </label>
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#5a6577] mr-1">
+                              Módulos {res.name}:
+                            </span>
+                            {features.map((feat) => {
+                              const featChecked = Boolean(featurePermsMap[person.id]?.[feat.id]);
+                              const featBusy = togglingKey === `feat:${person.id}:${feat.id}`;
+                              return (
+                                <label
+                                  key={feat.id}
+                                  title={feat.description || feat.label}
+                                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer select-none ${
+                                    featChecked
+                                      ? 'border-[#eb5b29]/45 bg-white text-[#012d63]'
+                                      : 'border-[#d0d9e6] bg-white/60 text-[#5a6577] hover:border-[#012d63]/35'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={featChecked}
+                                    disabled={featBusy}
+                                    onChange={(e) =>
+                                      handleToggleFeaturePermission(
+                                        person.id,
+                                        feat.id,
+                                        e.target.checked
+                                      )
+                                    }
+                                    className="h-3.5 w-3.5 rounded accent-[#eb5b29] cursor-pointer"
+                                  />
+                                  <span>{feat.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
                         );
-                      })
-                    )}
+                      })}
                   </div>
                 </div>
               );

@@ -56,3 +56,22 @@ export interface HubUserPermission {
   created_at: string;
   updated_at: string;
 }
+
+export interface HubResourceFeature {
+  id: string;
+  resource_id: string;
+  feature_key: string;
+  label: string;
+  description: string | null;
+  default_on: boolean;
+  display_order: number;
+  is_active: boolean;
+}
+
+export interface HubUserFeaturePermission {
+  id: string;
+  user_id: string;
+  feature_id: string;
+  can_access: boolean;
+  granted_by: string | null;
+}
